@@ -1,0 +1,51 @@
+# GitFlow Guardian
+
+Prototype autonomous agent that reacts to GitLab webhooks to prevent common Git workflow mistakes.
+
+## What it does (prototype)
+
+- Receives GitLab webhook events (push + merge request)
+- Runs validations (branch naming, commit message quality, TODO/debug scan)
+- Adds feedback directly back to GitLab (MR notes)
+
+## Quick start
+
+1. Install Python 3.11+
+2. Create `.env` from `.env.example`
+3. Start the server:
+
+```bash
+uvicorn gitflow_guardian.main:app --host 0.0.0.0 --port 8000
+```
+
+4. Configure GitLab Project/Group Webhooks to `POST /webhook`.
+   - Set `X-Gitlab-Token` to match `GITLAB_WEBHOOK_SECRET`.
+
+## Demo (no GitLab required)
+
+You can run a local simulation that prints what the agent would do:
+
+```bash
+python -c "import sys,asyncio; sys.path.insert(0,'src'); from gitflow_guardian.cli.simulate_demo import main; asyncio.run(main())"
+```
+
+## Environment variables
+
+- `GITLAB_WEBHOOK_SECRET` (required): shared secret GitLab sends in `X-Gitlab-Token`
+- `GITLAB_PRIVATE_TOKEN` (required): token for GitLab REST API calls
+- `GITLAB_API_BASE_URL` (default: `https://gitlab.com/api/v4`)
+- `LLM_API_KEY` (required for real LLM calls)
+- `LLM_BASE_URL` (default: Groq OpenAI-compatible base URL)
+- `LLM_MODEL` (default: `llama-3.3-70b-versatile`)
+
+## Safety flags
+
+Behavior is gated with feature flags (to reduce false positives).
+
+- `AUTO_BRANCH_CREATE` (default: `true`)
+- `AUTO_COMMIT_AMEND` (default: `false`)
+- `AUTO_CONFLICT_RESOLVE` (default: `false`)
+- `AUTO_TEST_GENERATE` (default: `false`)
+
+Note: In this MVP, the agent does not perform automatic conflict resolution or automatic test generation; these flags are included for future extension and are currently ignored.
+
