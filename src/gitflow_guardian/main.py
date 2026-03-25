@@ -234,6 +234,58 @@ def _extract_git_url_from_text(text: str) -> Optional[str]:
     return m.group(0) if m else None
 
 
+def _ui_git(path: str, args: list[str], *, timeout_s: int = 30) -> dict[str, Any]:
+    """
+    Run a git command for the UI and return structured output.
+    We keep it best-effort: failures are returned as messages (no exceptions).
+    """
+    git_cmd = _get_git_executable()
+    code, out = _run_cmd([git_cmd, *args], cwd=path, timeout_s=timeout_s)
+    return {"ok": code == 0, "returncode": code, "output": out}
+
+
+def _format_git_result(title: str, res: dict[str, Any]) -> str:
+    """
+    Format git outputs in a way that the HTML UI renders nicely.
+    """
+    out = res.get("output") or ""
+    codeblock = f"```text\n{out}\n```" if out else "```text\n(no output)\n```"
+    status = "✓" if res.get("ok") else "✗"
+    return f"{status} {title}\n{codeblock}"
+
+
+def _extract_origin_branch_from_text(text: str) -> Optional[str]:
+    m = re.search(r"origin/([A-Za-z0-9._/-]+)", text)
+    return m.group(1) if m else None
+
+
+def _extract_n_from_text(text: str, default_n: int = 10) -> int:
+    m = re.search(r"\b(\d{1,3})\b", text)
+    if not m:
+        return default_n
+    try:
+        n = int(m.group(1))
+        return max(1, min(n, 50))
+    except Exception:
+        return default_n
+
+
+def _extract_branch_for_remote_log(text: str) -> Optional[str]:
+    """
+    Extract branch name for remote log-like requests.
+    Accepts:
+    - `origin/<branch>`
+    - `sur <branch>` / `vers <branch>` (heuristic)
+    """
+    b = _extract_origin_branch_from_text(text)
+    if b:
+        return b
+    m = re.search(r"\b(?:sur|vers)\s+([A-Za-z0-9._-]{3,120})\b", text, flags=re.IGNORECASE)
+    if m:
+        return m.group(1)
+    return None
+
+
 def analyze_project(path: str) -> dict[str, Any]:
     """
     Lightweight local analyzer used by the HTML UI:
@@ -446,6 +498,54 @@ def git_push(path: str, remote: str, *, branch: str, message: str) -> dict[str, 
     code, out = _run_cmd([git_cmd, "remote", "add", "origin", remote], cwd=str(p))
     results.append(f"git remote add: {'ok' if code == 0 else 'fail'} {out[:160]}")
 
+    # Pull/rebase remote changes before commit+push (best-effort).
+    # We must not auto-resolve merge conflicts. If conflicts appear, we return failure.
+    stashed = False
+    try:
+        code, dirty = _run_cmd([git_cmd, "status", "--porcelain"], cwd=str(p), timeout_s=10)
+        is_dirty = bool((dirty or "").strip())
+        if is_dirty:
+            code2, out2 = _run_cmd(
+                [git_cmd, "stash", "push", "-u", "-m", "gitflow_guardian_pre_push"],
+                cwd=str(p),
+                timeout_s=10,
+            )
+            stashed = code2 == 0
+            results.append(f"git stash: {'ok' if stashed else 'skip'} {out2[:120]}")
+    except Exception as e:
+        results.append(f"pre-pull stash skipped ({str(e)[:100]})")
+
+    # Only attempt pull if the remote branch exists.
+    try:
+        code_f, out_f = _run_cmd([git_cmd, "fetch", "origin", branch], cwd=str(p), timeout_s=20)
+        if code_f == 0:
+            code_r, out_r = _run_cmd([git_cmd, "pull", "--rebase", "origin", branch], cwd=str(p), timeout_s=60)
+            results.append(f"git pull --rebase: {'ok' if code_r == 0 else 'fail'} {out_r[:160]}")
+        else:
+            results.append(f"remote branch not found (fetch): {out_f[:120]}")
+    except Exception as e:
+        results.append(f"pre-pull failed ({str(e)[:100]})")
+
+    if stashed:
+        try:
+            code_p, out_p = _run_cmd([git_cmd, "stash", "pop"], cwd=str(p), timeout_s=20)
+            results.append(f"git stash pop: {'ok' if code_p == 0 else 'fail'} {out_p[:160]}")
+        except Exception as e:
+            results.append(f"stash pop failed ({str(e)[:100]})")
+
+    # If there are unresolved conflicts, do not proceed with commit/push.
+    try:
+        code_u, out_u = _run_cmd([git_cmd, "diff", "--name-only", "--diff-filter=U"], cwd=str(p), timeout_s=10)
+        if code_u == 0 and (out_u or "").strip():
+            return {
+                "success": False,
+                "results": results,
+                "msg": "Conflits détectés après pull/rebase. Résous manuellement puis réessaie.",
+            }
+    except Exception:
+        # If detection fails, continue best-effort.
+        pass
+
     # Stage
     code, out = _run_cmd([git_cmd, "add", "-A"], cwd=str(p))
     results.append(f"git add: {'ok' if code == 0 else 'fail'} {out[:160]}")
@@ -482,9 +582,21 @@ def _extract_branch_from_text(text: str) -> Optional[str]:
         return m.group(1)
 
     # Or direct token patterns.
-    m2 = re.search(r"\b(feature/[A-Za-z0-9._/-]+|bugfix/[A-Za-z0-9._/-]+|hotfix/[A-Za-z0-9._/-]+|main|master)\b", text)
+    m2 = re.search(
+        r"\b(feature/[A-Za-z0-9._/-]+|bugfix/[A-Za-z0-9._/-]+|hotfix/[A-Za-z0-9._/-]+|main|master)\b",
+        text,
+    )
     if m2:
         return m2.group(1)
+
+    # Fallback: accept a simple branch name token like `demo-branch`.
+    # This is useful for the UI flow where the user explicitly chooses the branch.
+    # We intentionally keep this conservative: no spaces; allow [A-Za-z0-9._/-] but disallow obvious commands.
+    if any(cmd in text.lower() for cmd in ["push", "pusher", "envoie", "envoi", "commit", "gen"]):
+        return None
+    m3 = re.fullmatch(r"[A-Za-z0-9._-]{3,120}", text.strip())
+    if m3:
+        return text.strip()
 
     return None
 
@@ -615,6 +727,80 @@ async def chat(msg: ChatMessage) -> dict[str, Any]:
                 "session": await get_session(),
             }
 
+        # Git inspection commands for the UI (no mutations).
+        # We detect them early so they don't accidentally trigger the push workflow.
+        t = text.lower()
+        path = _ui_session.get("local_path")
+        if (
+            # status-like
+            ("git status" in t or "show git status" in t or "status" in t or "statut" in t or "etat" in t)
+            or ("git remote" in t or "remote -v" in t or "url remote" in t or "adresse remote" in t or "origin" in t and "url" in t)
+            or ("git branch -r" in t or "remote branches" in t or "branches distantes" in t)
+            or (("git branch" in t or "branches" in t) and "remote" in t and path)
+            or ("git fetch" in t or "rafraichir" in t or "rafraîchir" in t or "mettre a jour remote" in t or "sync remote" in t)
+            or ("remote" in t and ("log" in t or "commits" in t or "pushes" in t or "derniers" in t or "historique" in t or "pousses" in t) and path)
+            or (("derniers commits" in t or "historique remote" in t or "dernier push" in t or "derniers push" in t) and path)
+            # plain "branches" (local)
+            or ("branches" in t and "remote" not in t and path)
+        ):
+            if not path:
+                return {"response": "❌ Donne-moi d'abord le chemin du dossier.", "tool_executed": None, "session": await get_session()}
+
+            # Specific commands
+            if "git status" in t or "show git status" in t or ("statut" in t) or ("etat" in t) or ("situation" in t) or ("status" in t and "git" in t):
+                res = _ui_git(path, ["status", "-sb"], timeout_s=20)
+                return {"response": _format_git_result("git status -sb", res), "tool_executed": None, "session": await get_session()}
+
+            if "git remote" in t or "remote -v" in t or "url remote" in t or "adresse remote" in t or ("origin" in t and ("url" in t or "adresse" in t)):
+                res = _ui_git(path, ["remote", "-v"], timeout_s=20)
+                return {"response": _format_git_result("git remote -v", res), "tool_executed": None, "session": await get_session()}
+
+            if "git branch -r" in t or "remote branches" in t or "branches distantes" in t or ("branches" in t and "distant" in t):
+                res = _ui_git(path, ["branch", "-r", "--list"], timeout_s=20)
+                return {"response": _format_git_result("git branch -r", res), "tool_executed": None, "session": await get_session()}
+
+            if "git fetch" in t or "rafraichir" in t or "rafraîchir" in t or "mettre a jour remote" in t or "sync remote" in t:
+                res = _ui_git(path, ["fetch", "--prune", "origin"], timeout_s=60)
+                return {"response": _format_git_result("git fetch --prune origin", res), "tool_executed": None, "session": await get_session()}
+
+            # Remote commits / last pushes
+            if "remote" in t and ("log" in t or "commits" in t or "pushes" in t):
+                n = _extract_n_from_text(text, default_n=10)
+                branch = _extract_branch_for_remote_log(text)
+                if not branch:
+                    # Fallback: current branch -> origin/<current>
+                    cur = _ui_git(path, ["rev-parse", "--abbrev-ref", "HEAD"], timeout_s=10)
+                    branch = (cur.get("output") or "").strip() or None
+                if not branch:
+                    return {"response": "Je ne sais pas quelle branche regarder côté remote. Écris `origin/nom-de-branche`.", "tool_executed": None, "session": await get_session()}
+
+                # Make sure remote refs are current
+                _ui_git(path, ["fetch", "--prune", "origin"], timeout_s=60)
+                res = _ui_git(
+                    path,
+                    ["log", f"origin/{branch}", "-n", str(n), "--oneline", "--decorate"],
+                    timeout_s=30,
+                )
+                return {
+                    "response": _format_git_result(f"remote log origin/{branch} (last {n})", res),
+                    "tool_executed": None,
+                    "session": await get_session(),
+                }
+
+            if "git branch" in t and "remote" in t and path:
+                res = _ui_git(path, ["branch", "-a", "--list"], timeout_s=20)
+                return {"response": _format_git_result("git branch -a", res), "tool_executed": None, "session": await get_session()}
+
+            # Local branches list (when user asks generally).
+            if "branches" in t and "remote" not in t and path:
+                res = _ui_git(path, ["branch", "--list", "--format", "%(refname:short)"], timeout_s=20)
+                return {"response": _format_git_result("git branch (local)", res), "tool_executed": None, "session": await get_session()}
+
+            if "derniers commits" in t and path and "remote" not in t:
+                n = _extract_n_from_text(text, default_n=10)
+                res = _ui_git(path, ["log", "-n", str(n), "--oneline", "--decorate"], timeout_s=30)
+                return {"response": _format_git_result(f"local log (last {n})", res), "tool_executed": None, "session": await get_session()}
+
         # Consume messages for the interactive push workflow (branch + commit message).
         push_flow = _ui_session.get("push_flow") or {}
         push_state = push_flow.get("state")
@@ -629,19 +815,14 @@ async def chat(msg: ChatMessage) -> dict[str, Any]:
                 branch = _extract_branch_from_text(text)
                 if not branch:
                     return {
-                        "response": "Sur quelle branche tu veux pousser ? Exemple: `feature/demo-branch` ou `main`.",
+                        "response": "Étape 1/3: sur quelle branche tu veux pousser ? (ex: `demo-branch` ou `main`)\nRépond juste par le nom.",
                         "tool_executed": None,
                         "session": await get_session(),
                     }
                 _ui_session["push_flow"]["target_branch"] = branch
                 _ui_session["push_flow"]["state"] = "awaiting_commit"
                 return {
-                    "response": (
-                        f"Ok branche: `{branch}`.\n"
-                        "Message de commit:\n"
-                        "- soit tu donnes un message: `commit: ton message`\n"
-                        "- soit tu dis que le bot le génère: `gen`"
-                    ),
+                    "response": f"Étape 2/3: branche enregistrée = `{branch}`.\nMessage de commit :\n- soit `commit: ton message`\n- soit `gen` (bot génère un message)",
                     "tool_executed": None,
                     "session": await get_session(),
                 }
@@ -655,12 +836,12 @@ async def chat(msg: ChatMessage) -> dict[str, Any]:
                 commit_message = text[:240]
 
             if not commit_message:
-                return {"response": "Je n'ai pas compris. Réponds `commit: ...` ou `gen`.", "tool_executed": None, "session": await get_session()}
+                return {"response": "Étape 2/3: je n'ai pas compris le commit.\nRéponds `commit: ...` ou `gen`.", "tool_executed": None, "session": await get_session()}
 
             target_branch = _ui_session["push_flow"].get("target_branch")
             if not target_branch:
                 _ui_session["push_flow"] = {"state": None, "target_branch": None, "commit_message": None}
-                return {"response": "Erreur push_flow: branche manquante. Réessaie `push`.", "tool_executed": None, "session": await get_session()}
+                return {"response": "Erreur push_flow: branche manquante. Fais `push` et recommence.", "tool_executed": None, "session": await get_session()}
 
             result = git_push(path, remote, branch=str(target_branch), message=str(commit_message))
             tool_executed = {"name": "git_push", "result": json.dumps(result, ensure_ascii=False)}
@@ -696,7 +877,7 @@ async def chat(msg: ChatMessage) -> dict[str, Any]:
                 _ui_session["push_flow"]["state"] = "awaiting_branch"
                 _ui_session["push_flow"]["target_branch"] = None
                 _ui_session["push_flow"]["commit_message"] = None
-                return {"response": "Ok. Sur quelle branche tu veux pousser ? Exemple: `feature/demo-branch` ou `main`.", "tool_executed": None, "session": await get_session()}
+                return {"response": "Étape 1/3: sur quelle branche tu veux pousser ? (ex: `demo-branch` ou `main`)\nRépond juste par le nom.", "tool_executed": None, "session": await get_session()}
 
             return {
                 "response": (
@@ -709,6 +890,41 @@ async def chat(msg: ChatMessage) -> dict[str, Any]:
             }
 
         t = text.lower()
+
+        # If the user pasted a tool JSON by mistake (sometimes with extra text),
+        # execute it and return a normal answer. This avoids the UI showing raw tool payloads.
+        if "{" in text and '"tool"' in text:
+            try:
+                stripped = text.strip()
+                first = stripped.find("{")
+                last = stripped.rfind("}")
+                if first == -1 or last == -1 or last <= first:
+                    raise ValueError("no_json_object_detected")
+                tool_data = json.loads(stripped[first : last + 1])
+                tool_name = tool_data.get("tool")
+                params = tool_data.get("params") or {}
+                if tool_name == "analyze_project":
+                    path = params.get("path") or _ui_session.get("local_path")
+                    if not path:
+                        return {"response": "❌ Donne-moi d'abord le chemin du dossier.", "tool_executed": None, "session": session}
+                    result = analyze_project(path)
+                    _ui_session["last_analysis"] = result
+                    tool_executed = {"name": "analyze_project", "result": json.dumps(result, ensure_ascii=False)}
+                    return {
+                        "response": f"✅ Analyse terminée. Problèmes trouvés: {len(result.get('issues') or [])}",
+                        "tool_executed": tool_executed,
+                        "session": await get_session(),
+                    }
+                if tool_name == "fix_gitignore":
+                    path = params.get("path") or _ui_session.get("local_path")
+                    if not path:
+                        return {"response": "❌ Donne-moi d'abord le chemin du dossier.", "tool_executed": None, "session": session}
+                    result = fix_gitignore(path)
+                    tool_executed = {"name": "fix_gitignore", "result": json.dumps(result, ensure_ascii=False)}
+                    return {"response": f"✅ {result.get('msg','')}", "tool_executed": tool_executed, "session": await get_session()}
+            except Exception:
+                pass
+
         # In LLM mode we still execute “immediate” actions deterministically for reliability,
         # then we ask the LLM to explain the result interactively.
         allow_git_push = bool(re.search(r"\b(push|pusher|envoi|envoie)\b", t))
@@ -739,7 +955,7 @@ async def chat(msg: ChatMessage) -> dict[str, Any]:
             _ui_session["push_flow"]["state"] = "awaiting_branch"
             _ui_session["push_flow"]["target_branch"] = None
             _ui_session["push_flow"]["commit_message"] = None
-            return {"response": "Ok. Sur quelle branche tu veux pousser ? Exemple: `feature/demo-branch` ou `main`.", "tool_executed": None, "session": await get_session()}
+            return {"response": "Étape 1/3: sur quelle branche tu veux pousser ? (ex: `demo-branch` ou `main`)\nRépond juste par le nom.", "tool_executed": None, "session": await get_session()}
 
         # LLM mode: tool calling via JSON, then we execute tools on backend.
         llm = LLMClient(api_key=groq_key, base_url=settings.llm_base_url, model=settings.llm_model)
@@ -830,7 +1046,7 @@ Sinon, répond en texte normal (sans JSON).
                     _ui_session["push_flow"]["target_branch"] = None
                     _ui_session["push_flow"]["commit_message"] = None
                     return {
-                        "response": "Ok. Sur quelle branche tu veux pousser ? Exemple: `feature/demo-branch` ou `main`.",
+                        "response": "Étape 1/3: sur quelle branche tu veux pousser ? (ex: `demo-branch` ou `main`)\nRépond juste par le nom.",
                         "tool_executed": None,
                         "session": await get_session(),
                     }

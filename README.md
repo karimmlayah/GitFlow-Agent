@@ -15,7 +15,7 @@ Prototype autonomous agent that reacts to GitLab webhooks to prevent common Git 
 3. Start the server:
 
 ```bash
-uvicorn gitflow_guardian.main:app --host 0.0.0.0 --port 8000
+uvicorn --app-dir src gitflow_guardian.main:app --host 127.0.0.1 --port 8000
 ```
 
 4. Configure GitLab Project/Group Webhooks to `POST /webhook`.
@@ -26,7 +26,7 @@ Ce prototype sert une petite interface chat à la racine `/` (si tu as `index.ht
 
 1. Démarre le serveur (exemple) :
 ```bash
-uvicorn gitflow_guardian.main:app --host 127.0.0.1 --port 8000
+uvicorn --app-dir src gitflow_guardian.main:app --host 127.0.0.1 --port 8000
 ```
 2. Ouvre dans ton navigateur : `http://127.0.0.1:8000/`
 3. Si tu utilises l’`index.html` fourni dans `c:\Users\Mega-PC\Downloads\files\index.html`,
