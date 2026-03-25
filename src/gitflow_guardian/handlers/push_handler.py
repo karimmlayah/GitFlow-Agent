@@ -11,6 +11,7 @@ from ..models import WebhookEnvelope
 from ..rules.branch_naming import is_allowed_prefix, suggest_branch_name as suggest_branch_name_rule
 from ..rules.commit_rules import heuristic_check_commit_message, llm_review_commit_messages
 from ..rules.todo_detector import detect_todo_debug
+from ..rules.secret_detector import detect_secrets
 from ..utils.git import clone_repo_for_amend, push_branch_force
 from ..utils.text import slugify, smart_truncate
 
@@ -66,6 +67,11 @@ class PushHandler:
             except Exception:
                 # Keep push handler resilient; do not fail webhook requests.
                 diff_hits = []
+
+        # Best-effort secret detection from diff + commit messages (heuristic only).
+        secret_hits = detect_secrets(
+            text=diff_text + "\n" + "\n".join(commit_messages),
+        ).hits
 
         prohibited_default = branch in _DEFAULT_PROHIBITED_BRANCHES or (default_branch and branch == default_branch)
         # Branch suggestion is based on commit intent.
@@ -135,12 +141,48 @@ class PushHandler:
         todos_or_debug = diff_hits
 
         # Decide what to post.
-        if not branch_issue and not heuristic_issues and not todos_or_debug and not commit_review:
+        if (
+            not branch_issue
+            and not heuristic_issues
+            and not todos_or_debug
+            and not commit_review
+            and not secret_hits
+        ):
             return {
                 "skipped": True,
                 "reason": "no findings",
                 "branch": branch,
             }
+
+        # Risk level for CI gating.
+        if secret_hits:
+            risk_level = "high"
+        elif branch_issue or heuristic_issues or todos_or_debug:
+            risk_level = "medium"
+        else:
+            risk_level = "low"
+
+        if risk_level == "high":
+            ci_state = "failed"
+        elif risk_level == "medium":
+            ci_state = "failed" if settings.ci_block_on_medium else "pending"
+        else:
+            ci_state = "success"
+
+        # Update GitLab commit status (best effort) for branch protection.
+        try:
+            sha_target = commit_shas[0] or str(envelope.after or payload.get("after") or "")
+            if sha_target:
+                await self._gitlab.create_commit_status(
+                    project_id=project_id,
+                    sha=sha_target,
+                    state=ci_state,
+                    context=settings.ci_commit_status_context,
+                    description=f"GitFlow Guardian push validation: {risk_level}",
+                    target_url=settings.ci_status_target_url or None,
+                )
+        except Exception:
+            pass
 
         lines: list[str] = []
         lines.append("GitFlow Guardian: push validation report")
@@ -176,6 +218,12 @@ class PushHandler:
             lines.append("- Potential TODO/debug code detected in this push:")
             for label in sorted(set(todos_or_debug)):
                 lines.append(f"  - {label}")
+
+        if secret_hits:
+            lines.append("")
+            lines.append("- Potential secrets/API keys detected (heuristic):")
+            for h in secret_hits[:8]:
+                lines.append(f"  - {h}")
 
         body = "\n".join(lines)
 

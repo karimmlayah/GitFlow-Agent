@@ -21,6 +21,23 @@ uvicorn gitflow_guardian.main:app --host 0.0.0.0 --port 8000
 4. Configure GitLab Project/Group Webhooks to `POST /webhook`.
    - Set `X-Gitlab-Token` to match `GITLAB_WEBHOOK_SECRET`.
 
+## UI de test (optionnel, sans GitLab)
+Ce prototype sert une petite interface chat à la racine `/` (si tu as `index.html` dispo).
+
+1. Démarre le serveur (exemple) :
+```bash
+uvicorn gitflow_guardian.main:app --host 127.0.0.1 --port 8000
+```
+2. Ouvre dans ton navigateur : `http://127.0.0.1:8000/`
+3. Si tu utilises l’`index.html` fourni dans `c:\Users\Mega-PC\Downloads\files\index.html`,
+   assure-toi que le fichier existe, sinon définis `UI_INDEX_PATH` dans ton `.env`.
+4. Dans l’interface, envoie :
+   - `Mon projet est dans: C:\Users\...\mon-projet`
+   - `https://.../repo.git` (URL remote en finissant par `.git`)
+   - `analyze my project`
+   - `fix gitignore`
+   - `push` (écris bien “push/pusher/envoie”, sinon le backend refuse par sécurité)
+
 ## Demo (no GitLab required)
 
 You can run a local simulation that prints what the agent would do:

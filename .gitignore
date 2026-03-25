@@ -12,3 +12,48 @@ __pycache__/
 data/
 *.sqlite3
 
+# GitFlow Guardian (Python)
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+*.egg-info/
+dist/
+build/
+
+# Environment / secrets
+.env
+.env.*
+!.env.example
+.venv/
+venv/
+
+# Caches / test tooling
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+coverage.xml
+
+# Secrets material (common patterns)
+*.pem
+*.key
+*.crt
+*.p12
+*.pfx
+credentials*.json
+service-account*.json
+secrets*.json
+
+# IDE
+.vscode/
+.idea/
+
+# Runtime data
+data/
+*.sqlite3
+*.log
+
+# OS
+Thumbs.db
+.DS_Store

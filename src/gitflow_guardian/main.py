@@ -246,9 +246,17 @@ def analyze_project(path: str) -> dict[str, Any]:
     content = gitignore_path.read_text(encoding="utf-8", errors="ignore") if has_gitignore else ""
 
     required_patterns = [
-        ("env_files", ".env", "Missing ignore for `.env` files (secrets risk).", "high"),
+        ("env_files", ".env", "Missing ignore for `.env` (secrets risk).", "high"),
         ("venv", ".venv/", "Missing ignore for `.venv/` virtual environment.", "high"),
+        ("venv2", "venv/", "Missing ignore for `venv/` virtual environment.", "medium"),
         ("pycache", "__pycache__/", "Missing ignore for `__pycache__/`.", "medium"),
+        ("secrets_1", "*.pem", "Missing ignore for `*.pem` secrets/certs.", "high"),
+        ("secrets_2", "credentials*.json", "Missing ignore for `credentials*.json` secrets.", "high"),
+        ("secrets_3", "service-account*.json", "Missing ignore for `service-account*.json` secrets.", "high"),
+        ("secrets_4", "secrets*.json", "Missing ignore for `secrets*.json` secrets.", "high"),
+        ("pytest_cache", ".pytest_cache/", "Missing ignore for `.pytest_cache/`.", "low"),
+        ("ruff_cache", ".ruff_cache/", "Missing ignore for `.ruff_cache/`.", "low"),
+        ("data_sqlite", "data/", "Missing ignore for `data/` runtime folder.", "medium"),
     ]
     for _, pat, msg, sev in required_patterns:
         if pat not in content:
@@ -313,7 +321,7 @@ def fix_gitignore(path: str) -> dict[str, Any]:
     if not p.exists() or not p.is_dir():
         return {"success": False, "msg": f"Path not found: {path}"}
 
-    content = """# Python
+    block = """# GitFlow Guardian (Python)
 __pycache__/
 *.py[cod]
 *.pyo
@@ -322,24 +330,53 @@ __pycache__/
 dist/
 build/
 
-# Environment
+# Environment / secrets
 .env
 .env.*
 !.env.example
 .venv/
 venv/
 
+# Caches / test tooling
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+coverage.xml
+
+# Secrets material (common patterns)
+*.pem
+*.key
+*.crt
+*.p12
+*.pfx
+credentials*.json
+service-account*.json
+secrets*.json
+
 # IDE
 .vscode/
 .idea/
+
+# Runtime data
+data/
+*.sqlite3
+*.log
 
 # OS
 Thumbs.db
 .DS_Store
 """
     gitignore_path = p / ".gitignore"
-    gitignore_path.write_text(content, encoding="utf-8")
-    return {"success": True, "msg": "Ensemble .gitignore Python standard appliqué.", "path": str(gitignore_path)}
+    if gitignore_path.exists():
+        existing = gitignore_path.read_text(encoding="utf-8", errors="ignore")
+        key_checks = [".venv/", ".pytest_cache/", "secrets*.json", "data/"]
+        if any(k not in existing for k in key_checks):
+            gitignore_path.write_text(existing.rstrip() + "\n\n" + block, encoding="utf-8")
+    else:
+        gitignore_path.write_text(block, encoding="utf-8")
+
+    return {"success": True, "msg": "Ajout/creation de .gitignore: venv + secrets/API + caches + data.", "path": str(gitignore_path)}
 
 
 def git_push(path: str, remote: str, message: str = "chore: agent auto-push") -> dict[str, Any]:
@@ -364,6 +401,30 @@ def git_push(path: str, remote: str, message: str = "chore: agent auto-push") ->
 
     git_dir = p / ".git"
     results: list[str] = []
+
+    # Before pushing: ensure .gitignore is safe (venv + secrets + caches + runtime data).
+    try:
+        analysis = analyze_project(str(p))
+        issues = analysis.get("issues") or []
+        if issues:
+            # Warn, but do not block the user: agent must remain demo-friendly.
+            top = issues[:6]
+            short = "; ".join(str(i.get("msg", "")).strip() for i in top if i.get("msg"))
+            results.append(f"push warnings: {len(issues)} issue(s) found (top): {short}")
+        # If .gitignore is missing critical rules, fix it automatically.
+        gitignore_missing = not analysis.get("has_gitignore", False)
+        if gitignore_missing:
+            ig = fix_gitignore(str(p))
+            results.append(f"auto: fix_gitignore: {ig.get('msg')}")
+        else:
+            # If key lines are still missing, append them.
+            content = (p / ".gitignore").read_text(encoding="utf-8", errors="ignore")
+            key_checks = [".venv/", "secrets*.json", ".pytest_cache/", "data/"]
+            if any(k not in content for k in key_checks):
+                ig = fix_gitignore(str(p))
+                results.append(f"auto: fix_gitignore: {ig.get('msg')}")
+    except Exception as e:
+        results.append(f"auto: gitignore fix skipped ({str(e)[:120]})")
 
     # Init git if needed
     if not git_dir.exists():
@@ -444,34 +505,79 @@ async def reset_session() -> dict[str, Any]:
 
 @app.post("/chat")
 async def chat(msg: ChatMessage) -> dict[str, Any]:
-    text = (msg.message or "").strip()
-    if not text:
-        return {"response": "Empty message.", "tool_executed": None, "session": await get_session()}
+    try:
+        text = (msg.message or "").strip()
+        if not text:
+            return {"response": "Empty message.", "tool_executed": None, "session": await get_session()}
 
-    # Always try to extract path/remote locally (fast + reliable).
-    maybe_path = _extract_path_from_text(text)
-    session = await get_session()
-    if maybe_path:
-        _ui_session["local_path"] = maybe_path
-        return {
-            "response": f"📁 Chemin enregistré: {maybe_path}",
-            "tool_executed": None,
-            "session": await get_session(),
-        }
+        # Always try to extract path/remote locally (fast + reliable).
+        maybe_path = _extract_path_from_text(text)
+        session = await get_session()
+        if maybe_path:
+            _ui_session["local_path"] = maybe_path
+            return {
+                "response": f"📁 Chemin enregistré: {maybe_path}",
+                "tool_executed": None,
+                "session": await get_session(),
+            }
 
-    maybe_remote = _extract_git_url_from_text(text)
-    if maybe_remote:
-        _ui_session["remote_url"] = maybe_remote
-        return {
-            "response": f"🔗 Remote Git enregistré: {maybe_remote}",
-            "tool_executed": None,
-            "session": await get_session(),
-        }
+        maybe_remote = _extract_git_url_from_text(text)
+        if maybe_remote:
+            _ui_session["remote_url"] = maybe_remote
+            return {
+                "response": f"🔗 Remote Git enregistré: {maybe_remote}",
+                "tool_executed": None,
+                "session": await get_session(),
+            }
 
-    groq_key = os.getenv("GROQ_API_KEY") or getattr(settings, "llm_api_key", "") or ""
-    if not groq_key:
-        # Fallback: deterministic behavior if LLM is not configured.
+        groq_key = os.getenv("GROQ_API_KEY") or getattr(settings, "llm_api_key", "") or ""
+        if not groq_key:
+            # Fallback: deterministic behavior if LLM is not configured.
+            t = text.lower()
+            if any(x in t for x in ["analyze", "analyse", "scan", "check", "analyser"]):
+                path = _ui_session.get("local_path")
+                if not path:
+                    return {"response": "❌ Donne-moi d'abord le chemin du dossier (ex: C:\\Users\\...\\mon-projet).", "tool_executed": None, "session": session}
+                result = analyze_project(path)
+                _ui_session["last_analysis"] = result
+                tool_executed = {"name": "analyze_project", "result": json.dumps(result, ensure_ascii=False)}
+                return {"response": "✅ Analyse terminée.", "tool_executed": tool_executed, "session": await get_session()}
+
+            if ("fix" in t and "gitignore" in t) or ("gitignore" in t and "fix" in t) or t.strip() == "fix gitignore":
+                path = _ui_session.get("local_path")
+                if not path:
+                    return {"response": "❌ Donne-moi d'abord le chemin du dossier.", "tool_executed": None, "session": session}
+                result = fix_gitignore(path)
+                tool_executed = {"name": "fix_gitignore", "result": json.dumps(result, ensure_ascii=False)}
+                return {"response": f"✅ .gitignore appliqué.\n{result.get('msg','')}", "tool_executed": tool_executed, "session": await get_session()}
+
+            if "push" in t or "pusher" in t or "envoie" in t or "envoi" in t:
+                path = _ui_session.get("local_path")
+                remote = _ui_session.get("remote_url")
+                if not path or not remote:
+                    return {"response": "❌ J'ai besoin du chemin local et du remote Git (URL .git).", "tool_executed": None, "session": session}
+                result = git_push(path, remote)
+                tool_executed = {"name": "git_push", "result": json.dumps(result, ensure_ascii=False)}
+                return {
+                    "response": result.get("msg") or ("Push OK" if result.get("success") else "Push failed"),
+                    "tool_executed": tool_executed,
+                    "session": await get_session(),
+                }
+
+            return {
+                "response": (
+                    "Je n'ai pas GROQ configuré.\n"
+                    "Commande disponible: `analyze`, `fix gitignore`, `push`.\n"
+                    "Donne d'abord: le chemin (ex: C:\\Users\\...\\mon-projet) et le remote .git (ex: https://.../repo.git)."
+                ),
+                "tool_executed": None,
+                "session": session,
+            }
+
         t = text.lower()
+        # In LLM mode we still execute “immediate” actions deterministically for reliability,
+        # then we ask the LLM to explain the result interactively.
+        allow_git_push = bool(re.search(r"\b(push|pusher|envoi|envoie)\b", t))
         if any(x in t for x in ["analyze", "analyse", "scan", "check", "analyser"]):
             path = _ui_session.get("local_path")
             if not path:
@@ -489,76 +595,32 @@ async def chat(msg: ChatMessage) -> dict[str, Any]:
             tool_executed = {"name": "fix_gitignore", "result": json.dumps(result, ensure_ascii=False)}
             return {"response": f"✅ .gitignore appliqué.\n{result.get('msg','')}", "tool_executed": tool_executed, "session": await get_session()}
 
-        if "push" in t or "pusher" in t or "envoie" in t or "envoi" in t:
+        if "push" in t or "pusher" in t or "envoi" in t or "envoie" in t:
             path = _ui_session.get("local_path")
             remote = _ui_session.get("remote_url")
             if not path or not remote:
                 return {"response": "❌ J'ai besoin du chemin local et du remote Git (URL .git).", "tool_executed": None, "session": session}
+            if not allow_git_push:
+                return {"response": "⚠️ Push non autorisé. Dis-moi clairement: push/pusher.", "tool_executed": None, "session": session}
             result = git_push(path, remote)
             tool_executed = {"name": "git_push", "result": json.dumps(result, ensure_ascii=False)}
-            return {
-                "response": result.get("msg") or ("Push OK" if result.get("success") else "Push failed"),
-                "tool_executed": tool_executed,
-                "session": await get_session(),
-            }
+            return {"response": result.get("msg") or ("Push OK" if result.get("success") else "Push failed"), "tool_executed": tool_executed, "session": await get_session()}
 
-        return {
-            "response": (
-                "Je n'ai pas GROQ configuré.\n"
-                "Commande disponible: `analyze`, `fix gitignore`, `push`.\n"
-                "Donne d'abord: le chemin (ex: C:\\Users\\...\\mon-projet) et le remote .git (ex: https://.../repo.git)."
-            ),
-            "tool_executed": None,
-            "session": session,
-        }
+        # LLM mode: tool calling via JSON, then we execute tools on backend.
+        llm = LLMClient(api_key=groq_key, base_url=settings.llm_base_url, model=settings.llm_model)
 
-    t = text.lower()
-    # In LLM mode we still execute “immediate” actions deterministically for reliability,
-    # then we ask the LLM to explain the result interactively.
-    allow_git_push = bool(re.search(r"\b(push|pusher|envoi|envoie)\b", t))
-    if any(x in t for x in ["analyze", "analyse", "scan", "check", "analyser"]):
-        path = _ui_session.get("local_path")
-        if not path:
-            return {"response": "❌ Donne-moi d'abord le chemin du dossier (ex: C:\\Users\\...\\mon-projet).", "tool_executed": None, "session": session}
-        result = analyze_project(path)
-        _ui_session["last_analysis"] = result
-        tool_executed = {"name": "analyze_project", "result": json.dumps(result, ensure_ascii=False)}
-        return {"response": "✅ Analyse terminée.", "tool_executed": tool_executed, "session": await get_session()}
-
-    if ("fix" in t and "gitignore" in t) or ("gitignore" in t and "fix" in t) or t.strip() == "fix gitignore":
-        path = _ui_session.get("local_path")
-        if not path:
-            return {"response": "❌ Donne-moi d'abord le chemin du dossier.", "tool_executed": None, "session": session}
-        result = fix_gitignore(path)
-        tool_executed = {"name": "fix_gitignore", "result": json.dumps(result, ensure_ascii=False)}
-        return {"response": f"✅ .gitignore appliqué.\n{result.get('msg','')}", "tool_executed": tool_executed, "session": await get_session()}
-
-    if "push" in t or "pusher" in t or "envoi" in t or "envoie" in t:
-        path = _ui_session.get("local_path")
-        remote = _ui_session.get("remote_url")
-        if not path or not remote:
-            return {"response": "❌ J'ai besoin du chemin local et du remote Git (URL .git).", "tool_executed": None, "session": session}
-        if not allow_git_push:
-            return {"response": "⚠️ Push non autorisé. Dis-moi clairement: push/pusher.", "tool_executed": None, "session": session}
-        result = git_push(path, remote)
-        tool_executed = {"name": "git_push", "result": json.dumps(result, ensure_ascii=False)}
-        return {"response": result.get("msg") or ("Push OK" if result.get("success") else "Push failed"), "tool_executed": tool_executed, "session": await get_session()}
-
-    # LLM mode: tool calling via JSON, then we execute tools on backend.
-    llm = LLMClient(api_key=groq_key, base_url=settings.llm_base_url, model=settings.llm_model)
-
-    def _detect_language(user_text: str) -> str:
-        if re.search(r"[\u0600-\u06FF]", user_text):
-            return "ar"
-        if re.search(r"\b(bonjour|merci|comment|fran[cç]ais)\b", user_text.lower()):
+        def _detect_language(user_text: str) -> str:
+            if re.search(r"[\u0600-\u06FF]", user_text):
+                return "ar"
+            if re.search(r"\b(bonjour|merci|comment|fran[cç]ais)\b", user_text.lower()):
+                return "fr"
+            if re.search(r"[A-Za-z]", user_text) and "je " in user_text.lower():
+                return "fr"
             return "fr"
-        if re.search(r"[A-Za-z]", user_text) and "je " in user_text.lower():
-            return "fr"
-        return "fr"
 
-    language = _detect_language(text)
+        language = _detect_language(text)
 
-    system_prompt = f"""
+        system_prompt = f"""
 Tu es GitFlow Guardian (interface interactive).
 Langue de réponse: {language}.
 
@@ -573,87 +635,94 @@ TOOLS:
 Sinon, répond en texte normal (sans JSON).
 """
 
-    context = {
-        "local_path": _ui_session.get("local_path"),
-        "remote_url": _ui_session.get("remote_url"),
-        "last_analysis": _ui_session.get("last_analysis"),
-        "history_len": len(_ui_session.get("history") or []),
-    }
+        context = {
+            "local_path": _ui_session.get("local_path"),
+            "remote_url": _ui_session.get("remote_url"),
+            "last_analysis": _ui_session.get("last_analysis"),
+            "history_len": len(_ui_session.get("history") or []),
+        }
 
-    messages: list[dict[str, Any]] = [
-        {"role": "system", "content": system_prompt.strip()},
-        {"role": "user", "content": f"Session context: {json.dumps(context, ensure_ascii=False)}\nUser message: {text}"},
-    ]
+        messages: list[dict[str, Any]] = [
+            {"role": "system", "content": system_prompt.strip()},
+            {"role": "user", "content": f"Session context: {json.dumps(context, ensure_ascii=False)}\nUser message: {text}"},
+        ]
 
-    # Keep short; UI does not require deep history.
-    try:
-        raw = await llm.chat_completion(messages=messages, response_format=None)
-        raw_str = raw.strip()
+        # Keep short; UI does not require deep history.
+        try:
+            raw = await llm.chat_completion(messages=messages, response_format=None)
+            raw_str = raw.strip()
+        except Exception as e:
+            # UI expects JSON. Never crash endpoint because of Groq errors.
+            err = str(e)
+            return {
+                "response": (
+                    "⚠️ Erreur Groq/LLM.\n"
+                    "Vérifie `LLM_MODEL` dans `.env` (un modèle peut être décommissionné) et `GROQ_API_KEY`.\n\n"
+                    f"Erreur technique: {err[:350]}"
+                ),
+                "tool_executed": None,
+                "session": await get_session(),
+            }
+
+        # Try tool call parsing.
+        tool_executed: Optional[dict[str, Any]] = None
+        if raw_str.startswith("{"):
+            try:
+                tool_data = json.loads(raw_str)
+                tool_name = tool_data.get("tool")
+                params = tool_data.get("params") or {}
+                if tool_name == "analyze_project":
+                    path = params.get("path") or _ui_session.get("local_path")
+                    if not path:
+                        raise ValueError("missing path")
+                    result = analyze_project(path)
+                    _ui_session["last_analysis"] = result
+                    tool_executed = {"name": "analyze_project", "result": json.dumps(result, ensure_ascii=False)}
+                elif tool_name == "fix_gitignore":
+                    path = params.get("path") or _ui_session.get("local_path")
+                    if not path:
+                        raise ValueError("missing path")
+                    result = fix_gitignore(path)
+                    tool_executed = {"name": "fix_gitignore", "result": json.dumps(result, ensure_ascii=False)}
+                elif tool_name == "git_push":
+                    if not allow_git_push:
+                        raise ValueError("push not explicitly requested")
+                    path = params.get("path") or _ui_session.get("local_path")
+                    remote = params.get("remote") or _ui_session.get("remote_url")
+                    message = params.get("message") or "chore: agent auto-push"
+                    if not path or not remote:
+                        raise ValueError("missing path or remote")
+                    result = git_push(path, remote, message=message)
+                    tool_executed = {"name": "git_push", "result": json.dumps(result, ensure_ascii=False)}
+                else:
+                    tool_name = None
+
+                if tool_executed:
+                    # Ask LLM to explain tool result to user.
+                    explain_messages: list[dict[str, Any]] = [
+                        {"role": "system", "content": "Explain the tool result clearly and propose next steps. Keep it concise."},
+                        {"role": "user", "content": f"Tool result (JSON string): {tool_executed['result']}\nOriginal user message: {text}"},
+                    ]
+                    try:
+                        final = await llm.chat_completion(messages=explain_messages, response_format=None)
+                        final_text = final.strip()
+                    except Exception as e:
+                        final_text = (
+                            "Tool exécuté.\n"
+                            f"Résultat:\n{tool_executed['result']}\n\n"
+                            f"(Groq explanation error: {str(e)[:180]})"
+                        )
+                    return {"response": final_text, "tool_executed": tool_executed, "session": await get_session()}
+            except Exception:
+                # If tool parsing/execution fails, fall back to raw LLM text.
+                pass
+
+        return {"response": raw_str, "tool_executed": None, "session": await get_session()}
     except Exception as e:
-        # UI expects JSON. Never crash endpoint because of Groq errors.
-        err = str(e)
+        # Last-resort handler so the frontend always receives JSON.
         return {
-            "response": (
-                "⚠️ Erreur Groq/LLM.\n"
-                "Vérifie `LLM_MODEL` dans `.env` (un modèle peut être décommissionné) et `GROQ_API_KEY`.\n\n"
-                f"Erreur technique: {err[:350]}"
-            ),
+            "response": f"⚠️ Erreur backend: {type(e).__name__}: {str(e)[:300]}",
             "tool_executed": None,
             "session": await get_session(),
         }
-
-    # Try tool call parsing.
-    tool_executed: Optional[dict[str, Any]] = None
-    if raw_str.startswith("{"):
-        try:
-            tool_data = json.loads(raw_str)
-            tool_name = tool_data.get("tool")
-            params = tool_data.get("params") or {}
-            if tool_name == "analyze_project":
-                path = params.get("path") or _ui_session.get("local_path")
-                if not path:
-                    raise ValueError("missing path")
-                result = analyze_project(path)
-                _ui_session["last_analysis"] = result
-                tool_executed = {"name": "analyze_project", "result": json.dumps(result, ensure_ascii=False)}
-            elif tool_name == "fix_gitignore":
-                path = params.get("path") or _ui_session.get("local_path")
-                if not path:
-                    raise ValueError("missing path")
-                result = fix_gitignore(path)
-                tool_executed = {"name": "fix_gitignore", "result": json.dumps(result, ensure_ascii=False)}
-            elif tool_name == "git_push":
-                if not allow_git_push:
-                    raise ValueError("push not explicitly requested")
-                path = params.get("path") or _ui_session.get("local_path")
-                remote = params.get("remote") or _ui_session.get("remote_url")
-                message = params.get("message") or "chore: agent auto-push"
-                if not path or not remote:
-                    raise ValueError("missing path or remote")
-                result = git_push(path, remote, message=message)
-                tool_executed = {"name": "git_push", "result": json.dumps(result, ensure_ascii=False)}
-            else:
-                tool_name = None
-
-            if tool_executed:
-                # Ask LLM to explain tool result to user.
-                explain_messages: list[dict[str, Any]] = [
-                    {"role": "system", "content": "Explain the tool result clearly and propose next steps. Keep it concise."},
-                    {"role": "user", "content": f"Tool result (JSON string): {tool_executed['result']}\nOriginal user message: {text}"},
-                ]
-                try:
-                    final = await llm.chat_completion(messages=explain_messages, response_format=None)
-                    final_text = final.strip()
-                except Exception as e:
-                    final_text = (
-                        "Tool exécuté.\n"
-                        f"Résultat:\n{tool_executed['result']}\n\n"
-                        f"(Groq explanation error: {str(e)[:180]})"
-                    )
-                return {"response": final_text, "tool_executed": tool_executed, "session": await get_session()}
-        except Exception:
-            # If tool parsing/execution fails, fall back to raw LLM text.
-            pass
-
-    return {"response": raw_str, "tool_executed": None, "session": await get_session()}
 

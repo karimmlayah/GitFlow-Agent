@@ -8,6 +8,7 @@ from ..ai.prompts import mr_risk_scan_prompt, mr_summary_prompt
 from ..config import settings
 from ..gitlab.client import GitLabClient
 from ..models import WebhookEnvelope
+from ..rules.secret_detector import detect_secrets
 from ..utils.text import smart_truncate
 
 
@@ -61,6 +62,8 @@ class MRHandler:
         llm_summary = await self._summarize_mr(title=mr_title, description=mr_desc, changed_files=changed_files)
         risk = await self._risk_scan(mr_summary=llm_summary.get("summary") if llm_summary else "", changed_files=changed_files, diff_text=diff_text)
 
+        secret_hits = detect_secrets(text=diff_text).hits
+
         reviewers = await self._suggest_reviewers(
             project_id=project_id,
             mr=mr,
@@ -78,6 +81,54 @@ class MRHandler:
             tests_warning=tests_warning,
             changed_files=changed_files[:30],
         )
+
+        # Security / compliance section (heuristics + best-effort file existence checks).
+        try:
+            target_branch = str(mr.get("target_branch") or object_attributes.get("target_branch") or "")
+            license_ok, license_name = await self._check_license_files(project_id=project_id, ref=target_branch)
+            deps_ok = await self._check_dependency_manifests(project_id=project_id, ref=target_branch)
+
+            security_lines: list[str] = []
+            if secret_hits:
+                security_lines.append("Potential secrets/API keys detected (heuristic):")
+                for h in secret_hits[:10]:
+                    security_lines.append(f"- {h}")
+            else:
+                security_lines.append("Potential secrets/API keys: none detected (heuristic).")
+
+            security_lines.append("")
+            security_lines.append(f"License file: {'found' if license_ok else 'missing'}" + (f" ({license_name})" if license_name else ""))
+            security_lines.append(
+                f"Dependency manifest: {'found' if deps_ok else 'missing'} (pyproject.toml or requirements.txt)."
+            )
+
+            body = f"{body}\n\nSecurity/Compliance checks:\n" + "\n".join(security_lines)
+
+            # CI gating via Commit Status (optional, best-effort).
+            ci_risk_level = "high" if secret_hits else (risk.get("risk_level") or "low")
+            if ci_risk_level == "high":
+                ci_state = "failed"
+            elif ci_risk_level == "medium":
+                ci_state = "failed" if settings.ci_block_on_medium else "pending"
+            else:
+                ci_state = "success"
+
+            sha_target = (
+                str(mr.get("sha") or "")
+                or str((mr.get("last_commit") or {}).get("id") or "")
+                or str((mr.get("last_commit") or {}).get("sha") or "")
+            )
+            if sha_target:
+                await self._gitlab.create_commit_status(
+                    project_id=project_id,
+                    sha=sha_target,
+                    state=ci_state,
+                    context=f"{settings.ci_commit_status_context}/mr",
+                    description=f"GitFlow Guardian MR security/compliance: {ci_risk_level}",
+                    target_url=settings.ci_status_target_url or None,
+                )
+        except Exception:
+            pass
 
         try:
             await self._gitlab.create_merge_request_note(
@@ -290,4 +341,52 @@ class MRHandler:
             for f in changed_files[:12]:
                 lines.append(f"- {f}")
         return "\n".join(lines)
+
+    async def _check_license_files(self, *, project_id: int, ref: str) -> tuple[bool, str]:
+        """
+        Best-effort: check presence of LICENSE/COPYING files on `ref`.
+        """
+        effective_ref = ref
+        if not effective_ref:
+            try:
+                effective_ref = await self._gitlab.get_project_default_branch(project_id=project_id)
+            except Exception:
+                effective_ref = ""
+
+        if not effective_ref:
+            return False, ""
+
+        for p in ["LICENSE", "COPYING"]:
+            try:
+                txt = await self._gitlab.get_repository_file_raw(project_id=project_id, file_path=p, ref=effective_ref)
+                if txt and txt.strip():
+                    return True, p
+            except Exception:
+                continue
+
+        return False, ""
+
+    async def _check_dependency_manifests(self, *, project_id: int, ref: str) -> bool:
+        """
+        Best-effort: check pyproject.toml or requirements.txt existence on `ref`.
+        """
+        effective_ref = ref
+        if not effective_ref:
+            try:
+                effective_ref = await self._gitlab.get_project_default_branch(project_id=project_id)
+            except Exception:
+                effective_ref = ""
+
+        if not effective_ref:
+            return False
+
+        for p in ["pyproject.toml", "requirements.txt"]:
+            try:
+                txt = await self._gitlab.get_repository_file_raw(project_id=project_id, file_path=p, ref=effective_ref)
+                if txt is not None:
+                    return True
+            except Exception:
+                continue
+
+        return False
 

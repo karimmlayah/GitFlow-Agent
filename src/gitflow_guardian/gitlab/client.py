@@ -185,3 +185,27 @@ class GitLabClient:
         # GitLab "commit comments" endpoint.
         return await self.post(f"/projects/{project_id}/repository/commits/{sha}/comments", json=payload)
 
+    async def create_commit_status(
+        self,
+        *,
+        project_id: int,
+        sha: str,
+        state: str,
+        context: str,
+        description: str,
+        target_url: str | None = None,
+    ) -> Any:
+        """
+        Sets a Commit Status for GitLab branch protection checks.
+
+        Endpoint: POST /projects/:id/statuses/:sha
+        """
+        payload: dict[str, Any] = {
+            "state": state,
+            "context": context,
+            "description": description,
+        }
+        if target_url:
+            payload["target_url"] = target_url
+        return await self.post(f"/projects/{project_id}/statuses/{sha}", json=payload)
+

@@ -33,6 +33,11 @@ class Settings(BaseSettings):
     auto_conflict_resolve: bool = Field(False, alias="AUTO_CONFLICT_RESOLVE")
     auto_test_generate: bool = Field(False, alias="AUTO_TEST_GENERATE")
 
+    # CI gating via GitLab Commit Status (for branch protection).
+    ci_block_on_medium: bool = Field(False, alias="CI_BLOCK_ON_MEDIUM")
+    ci_commit_status_context: str = Field("gitflow-guardian/push", alias="CI_COMMIT_STATUS_CONTEXT")
+    ci_status_target_url: str = Field("", alias="CI_STATUS_TARGET_URL")
+
 
 settings = Settings()
 

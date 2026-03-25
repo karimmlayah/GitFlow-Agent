@@ -4,9 +4,11 @@ import asyncio
 import os
 import sqlite3
 import json
+import hashlib
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Optional
+from pathlib import Path
 
 
 def _parse_sqlite_path(database_url: str) -> str:
@@ -28,8 +30,21 @@ class SQLiteIdempotencyStore:
         self._db_path = _parse_sqlite_path(database_url)
 
     async def init(self) -> None:
-        os.makedirs(os.path.dirname(self._db_path), exist_ok=True)
-        await asyncio.to_thread(self._init_sync)
+        # In some sandboxed environments, the target directory might not be writable.
+        # For prototype reliability, we fall back to a workspace-local DB if needed.
+        try:
+            os.makedirs(os.path.dirname(self._db_path), exist_ok=True)
+            await asyncio.to_thread(self._init_sync)
+        except sqlite3.OperationalError:
+            self._db_path = self._fallback_db_path()
+            os.makedirs(os.path.dirname(self._db_path), exist_ok=True)
+            await asyncio.to_thread(self._init_sync)
+
+    def _fallback_db_path(self) -> str:
+        base_dir = Path.cwd() / ".gitflow_guardian_data"
+        base_dir.mkdir(parents=True, exist_ok=True)
+        digest = hashlib.sha256(self._db_path.encode("utf-8")).hexdigest()[:16]
+        return str(base_dir / f"event_store_{digest}.sqlite3")
 
     def _init_sync(self) -> None:
         with sqlite3.connect(self._db_path) as conn:
