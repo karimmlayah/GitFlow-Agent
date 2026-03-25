@@ -184,6 +184,12 @@ _ui_session: dict[str, Any] = {
     "remote_url": None,
     "history": [],
     "last_analysis": None,
+    # Interactive push flow state (driven by the HTML UI at `/`).
+    "push_flow": {
+        "state": None,  # None | "awaiting_branch" | "awaiting_commit"
+        "target_branch": None,
+        "commit_message": None,
+    },
 }
 
 def _get_git_executable() -> str:
@@ -379,7 +385,7 @@ Thumbs.db
     return {"success": True, "msg": "Ajout/creation de .gitignore: venv + secrets/API + caches + data.", "path": str(gitignore_path)}
 
 
-def git_push(path: str, remote: str, message: str = "chore: agent auto-push") -> dict[str, Any]:
+def git_push(path: str, remote: str, *, branch: str, message: str) -> dict[str, Any]:
     """
     Push local folder to GitLab remote via git.
     Requires git installed and credentials available in the provided remote URL.
@@ -451,14 +457,93 @@ def git_push(path: str, remote: str, message: str = "chore: agent auto-push") ->
     else:
         results.append(f"git commit: {'ok' if code == 0 else 'fail'} {out[:160]}")
 
-    # Push: try main then master
-    for branch in ["main", "master"]:
-        code, out = _run_cmd([git_cmd, "push", "-u", "origin", f"HEAD:{branch}"], cwd=str(p))
-        results.append(f"git push {branch}: {'ok' if code == 0 else 'fail'} {out[:160]}")
-        if code == 0:
-            return {"success": True, "results": results, "msg": f"Push réussi vers {branch}."}
+    # Push to the requested branch.
+    code, out = _run_cmd([git_cmd, "push", "-u", "origin", f"HEAD:{branch}"], cwd=str(p))
+    results.append(f"git push {branch}: {'ok' if code == 0 else 'fail'} {out[:160]}")
 
-    return {"success": False, "results": results, "msg": "Push failed for main and master."}
+    if code == 0:
+        return {"success": True, "results": results, "msg": f"Push réussi vers {branch}."}
+
+    return {"success": False, "results": results, "msg": f"Push failed for branch: {branch}."}
+
+
+def _extract_branch_from_text(text: str) -> Optional[str]:
+    """
+    Extract a branch candidate from user text.
+
+    Supports common patterns:
+    - "push to feature/demo"
+    - "branch: bugfix/xyz"
+    - raw "feature/..." or "bugfix/..." tokens
+    """
+    # Prefer explicit "to/vers/sur branch"
+    m = re.search(r"(?:to|vers|sur)\s+([A-Za-z0-9._/-]+)", text, flags=re.IGNORECASE)
+    if m:
+        return m.group(1)
+
+    # Or direct token patterns.
+    m2 = re.search(r"\b(feature/[A-Za-z0-9._/-]+|bugfix/[A-Za-z0-9._/-]+|hotfix/[A-Za-z0-9._/-]+|main|master)\b", text)
+    if m2:
+        return m2.group(1)
+
+    return None
+
+
+def _extract_commit_message_from_text(text: str) -> Optional[str]:
+    """
+    Extract a commit message when the user provides it as:
+    - "commit: <message>"
+    """
+    m = re.search(r"commit\s*:\s*(.+)$", text, flags=re.IGNORECASE | re.DOTALL)
+    if m:
+        msg = m.group(1).strip()
+        return msg or None
+    return None
+
+
+async def _generate_commit_message_via_llm(*, path: str) -> str:
+    """
+    Generate a conventional commit message using LLM.
+    Best-effort: if LLM is unavailable, returns a deterministic fallback.
+    """
+    groq_key = os.getenv("GROQ_API_KEY") or getattr(settings, "llm_api_key", "") or ""
+    if not groq_key:
+        return "chore: improve project hygiene"
+
+    git_cmd = _get_git_executable()
+    # Keep prompt small: just grab a short status snapshot.
+    try:
+        code, out = _run_cmd([git_cmd, "status", "--porcelain"], cwd=path, timeout_s=10)
+        status_snapshot = out if code == 0 else ""
+    except Exception:
+        status_snapshot = ""
+
+    llm = LLMClient(api_key=groq_key, base_url=settings.llm_base_url, model=settings.llm_model)
+    messages: list[dict[str, Any]] = [
+        {
+            "role": "system",
+            "content": (
+                "You create a single conventional commit message for an automated push.\n"
+                "Return STRICT JSON only in the format: {\"suggested_message\": \"...\"}\n"
+                "Message must be <= 72 characters and should reflect typical gitflow fixes."
+            ),
+        },
+        {
+            "role": "user",
+            "content": (
+                f"Generate a commit message for the following git status:\n{status_snapshot}\n\n"
+                "If the status suggests hygiene fixes (gitignore/venv removals), prefer 'chore:' or 'fix:' accordingly."
+            ),
+        },
+    ]
+
+    raw = await llm.chat_completion(messages=messages, response_format=None)
+    try:
+        parsed = llm.parse_json_strict(raw)
+        msg = str(parsed.get("suggested_message") or "").strip()
+        return msg[:72] if msg else "chore: improve project hygiene"
+    except Exception:
+        return "chore: improve project hygiene"
 
 
 @app.get("/")
@@ -530,6 +615,58 @@ async def chat(msg: ChatMessage) -> dict[str, Any]:
                 "session": await get_session(),
             }
 
+        # Consume messages for the interactive push workflow (branch + commit message).
+        push_flow = _ui_session.get("push_flow") or {}
+        push_state = push_flow.get("state")
+        if push_state in {"awaiting_branch", "awaiting_commit"}:
+            path = _ui_session.get("local_path")
+            remote = _ui_session.get("remote_url")
+            if not path or not remote:
+                _ui_session["push_flow"] = {"state": None, "target_branch": None, "commit_message": None}
+                return {"response": "❌ Session push invalide. Donne-moi le chemin et l'URL remote, puis réessaie.", "tool_executed": None, "session": await get_session()}
+
+            if push_state == "awaiting_branch":
+                branch = _extract_branch_from_text(text)
+                if not branch:
+                    return {
+                        "response": "Sur quelle branche tu veux pousser ? Exemple: `feature/demo-branch` ou `main`.",
+                        "tool_executed": None,
+                        "session": await get_session(),
+                    }
+                _ui_session["push_flow"]["target_branch"] = branch
+                _ui_session["push_flow"]["state"] = "awaiting_commit"
+                return {
+                    "response": (
+                        f"Ok branche: `{branch}`.\n"
+                        "Message de commit:\n"
+                        "- soit tu donnes un message: `commit: ton message`\n"
+                        "- soit tu dis que le bot le génère: `gen`"
+                    ),
+                    "tool_executed": None,
+                    "session": await get_session(),
+                }
+
+            # awaiting_commit
+            commit_message = _extract_commit_message_from_text(text)
+            t = text.strip().lower()
+            if t in {"gen", "generate", "auto", "génère", "génere"}:
+                commit_message = await _generate_commit_message_via_llm(path=path)
+            elif not commit_message:
+                commit_message = text[:240]
+
+            if not commit_message:
+                return {"response": "Je n'ai pas compris. Réponds `commit: ...` ou `gen`.", "tool_executed": None, "session": await get_session()}
+
+            target_branch = _ui_session["push_flow"].get("target_branch")
+            if not target_branch:
+                _ui_session["push_flow"] = {"state": None, "target_branch": None, "commit_message": None}
+                return {"response": "Erreur push_flow: branche manquante. Réessaie `push`.", "tool_executed": None, "session": await get_session()}
+
+            result = git_push(path, remote, branch=str(target_branch), message=str(commit_message))
+            tool_executed = {"name": "git_push", "result": json.dumps(result, ensure_ascii=False)}
+            _ui_session["push_flow"] = {"state": None, "target_branch": None, "commit_message": None}
+            return {"response": result.get("msg") or ("Push OK" if result.get("success") else "Push failed"), "tool_executed": tool_executed, "session": await get_session()}
+
         groq_key = os.getenv("GROQ_API_KEY") or getattr(settings, "llm_api_key", "") or ""
         if not groq_key:
             # Fallback: deterministic behavior if LLM is not configured.
@@ -556,13 +693,10 @@ async def chat(msg: ChatMessage) -> dict[str, Any]:
                 remote = _ui_session.get("remote_url")
                 if not path or not remote:
                     return {"response": "❌ J'ai besoin du chemin local et du remote Git (URL .git).", "tool_executed": None, "session": session}
-                result = git_push(path, remote)
-                tool_executed = {"name": "git_push", "result": json.dumps(result, ensure_ascii=False)}
-                return {
-                    "response": result.get("msg") or ("Push OK" if result.get("success") else "Push failed"),
-                    "tool_executed": tool_executed,
-                    "session": await get_session(),
-                }
+                _ui_session["push_flow"]["state"] = "awaiting_branch"
+                _ui_session["push_flow"]["target_branch"] = None
+                _ui_session["push_flow"]["commit_message"] = None
+                return {"response": "Ok. Sur quelle branche tu veux pousser ? Exemple: `feature/demo-branch` ou `main`.", "tool_executed": None, "session": await get_session()}
 
             return {
                 "response": (
@@ -602,9 +736,10 @@ async def chat(msg: ChatMessage) -> dict[str, Any]:
                 return {"response": "❌ J'ai besoin du chemin local et du remote Git (URL .git).", "tool_executed": None, "session": session}
             if not allow_git_push:
                 return {"response": "⚠️ Push non autorisé. Dis-moi clairement: push/pusher.", "tool_executed": None, "session": session}
-            result = git_push(path, remote)
-            tool_executed = {"name": "git_push", "result": json.dumps(result, ensure_ascii=False)}
-            return {"response": result.get("msg") or ("Push OK" if result.get("success") else "Push failed"), "tool_executed": tool_executed, "session": await get_session()}
+            _ui_session["push_flow"]["state"] = "awaiting_branch"
+            _ui_session["push_flow"]["target_branch"] = None
+            _ui_session["push_flow"]["commit_message"] = None
+            return {"response": "Ok. Sur quelle branche tu veux pousser ? Exemple: `feature/demo-branch` ou `main`.", "tool_executed": None, "session": await get_session()}
 
         # LLM mode: tool calling via JSON, then we execute tools on backend.
         llm = LLMClient(api_key=groq_key, base_url=settings.llm_base_url, model=settings.llm_model)
@@ -689,11 +824,16 @@ Sinon, répond en texte normal (sans JSON).
                         raise ValueError("push not explicitly requested")
                     path = params.get("path") or _ui_session.get("local_path")
                     remote = params.get("remote") or _ui_session.get("remote_url")
-                    message = params.get("message") or "chore: agent auto-push"
                     if not path or not remote:
                         raise ValueError("missing path or remote")
-                    result = git_push(path, remote, message=message)
-                    tool_executed = {"name": "git_push", "result": json.dumps(result, ensure_ascii=False)}
+                    _ui_session["push_flow"]["state"] = "awaiting_branch"
+                    _ui_session["push_flow"]["target_branch"] = None
+                    _ui_session["push_flow"]["commit_message"] = None
+                    return {
+                        "response": "Ok. Sur quelle branche tu veux pousser ? Exemple: `feature/demo-branch` ou `main`.",
+                        "tool_executed": None,
+                        "session": await get_session(),
+                    }
                 else:
                     tool_name = None
 

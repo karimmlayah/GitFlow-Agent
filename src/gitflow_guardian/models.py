@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any, Literal, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 class WebhookEnvelope(BaseModel):
@@ -20,6 +20,30 @@ class WebhookEnvelope(BaseModel):
     # For merge request events
     object_attributes: Optional[dict[str, Any]] = None
     merge_request: Optional[dict[str, Any]] = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _populate_project_id(cls, data: Any) -> Any:
+        """
+        Normalize GitLab webhook payload project identifiers into `project_id`.
+
+        GitLab usually provides either:
+        - `project_id`
+        - `project: { id: ... }`
+        """
+        if not isinstance(data, dict):
+            return data
+
+        if data.get("project_id") is not None:
+            return data
+
+        project = data.get("project")
+        if isinstance(project, dict) and project.get("id") is not None:
+            data = dict(data)
+            data["project_id"] = project.get("id")
+            return data
+
+        return data
 
 
 EventKind = Literal["push", "merge_request"]
